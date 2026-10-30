@@ -51,6 +51,82 @@ impl std::fmt::Display for PublicationDate {
     }
 }
 
+/// The publication date of a record: read into its parts, or kept as the source wrote it when no
+/// year can be read from it.
+///
+/// ```
+/// use biblio::{Date, PublicationDate};
+///
+/// let parsed = Date::from(PublicationDate {
+///     year: 2024,
+///     month: Some(9),
+///     day: None,
+/// });
+/// assert_eq!(parsed.year(), Some(2024));
+/// assert_eq!(parsed.to_string(), "2024-09");
+///
+/// let unparsed = Date::Unparsed("in press".to_owned());
+/// assert_eq!(unparsed.year(), None);
+/// assert_eq!(unparsed.to_string(), "in press");
+/// ```
+///
+/// The parsers give [`Date::Unparsed`] only for text that is not blank, trimmed, but the variant
+/// holds any string, and the serialisers write it as it is. So blank text is read back as no date,
+/// as is text a CSV layout reads as blank, such as `NA` in the generic layout, and text that starts
+/// with something a format reads as a year, such as `2020 in press` in `NBIB` or `2020-05-01` in
+/// CSV, is read back as [`Date::Parsed`]. Text that one format could not read is written back
+/// unchanged in that same format.
+///
+/// With the `serde` feature, a parsed date is a [`PublicationDate`] object (or an array of its
+/// three fields), and an unparsed one a string: `{"year": 2024, "month": 9, "day": null}` or
+/// `"in press"`. Reading one needs a self-describing format such as JSON, which says whether a
+/// value is an object or a string; any other value cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(untagged, expecting = "a date object or a string")
+)]
+pub enum Date {
+    /// A date whose year, and perhaps month and day, could be read.
+    Parsed(PublicationDate),
+    /// The text of a date from which no year could be read, such as `"in press"` or `"n.d."`.
+    Unparsed(String),
+}
+
+impl Date {
+    /// The year of a parsed date; `None` for text that could not be read.
+    #[must_use]
+    pub fn year(&self) -> Option<i32> {
+        self.parsed().map(|date| date.year)
+    }
+
+    /// The parts of a parsed date; `None` for text that could not be read.
+    #[must_use]
+    pub fn parsed(&self) -> Option<PublicationDate> {
+        match self {
+            Self::Parsed(date) => Some(*date),
+            Self::Unparsed(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Date {
+    /// A parsed date as [`PublicationDate`] shows it (`2024-09-01`), and text as it is.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parsed(date) => date.fmt(f),
+            Self::Unparsed(text) => f.write_str(text),
+        }
+    }
+}
+
+impl From<PublicationDate> for Date {
+    fn from(date: PublicationDate) -> Self {
+        Self::Parsed(date)
+    }
+}
+
 use std::collections::HashMap;
 
 /// A single bibliographic record in a unified, format-agnostic representation.
@@ -109,8 +185,16 @@ pub struct Record {
     /// is unusual but possible (e.g. institutional reports).
     pub authors: Vec<String>,
 
-    /// Publication date.
-    pub date: Option<PublicationDate>,
+    /// Publication date, or the text of one that could not be read.
+    ///
+    /// Every format keeps a non-blank date it cannot read a year from as [`Date::Unparsed`], with
+    /// the text trimmed, and writes it back: `RIS` as `PY`, `NBIB` as `DP`, `EndNote XML` as
+    /// `dates/year`, `BibTeX` as `date`, and CSV in the date column, or in the year column of a
+    /// layout without one. A date that can be read wins over text that cannot, wherever each
+    /// appears, and a blank date leaves the date as it was. One exception: a `BibTeX` entry that
+    /// inherits the `date` of its `crossref` parent, or of an `xdata` entry, loses its own `year`
+    /// while being read, so that unreadable date wins over the entry's readable year.
+    pub date: Option<Date>,
 
     /// Journal, periodical or other containing work (e.g. `"Nature"`, or a book or proceedings
     /// title). This is the full name where the source provides one, and otherwise an abbreviation
@@ -267,10 +351,10 @@ impl RecordBuilder {
         self
     }
 
-    /// Set the publication date.
+    /// Set the publication date: a [`PublicationDate`], or a [`Date`].
     #[must_use]
-    pub fn date(mut self, date: PublicationDate) -> Self {
-        self.record.date = Some(date);
+    pub fn date(mut self, date: impl Into<Date>) -> Self {
+        self.record.date = Some(date.into());
         self
     }
 

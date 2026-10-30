@@ -16,9 +16,9 @@ use crate::identifier;
 use crate::parse_util::{
     append_to_last, append_to_opt, check_empty, first_non_blank, non_blank, non_blank_values,
     normalize_line_endings, own_extras, parsed, push_extra, report_missing_title,
-    strip_byte_order_mark,
+    strip_byte_order_mark, update_date,
 };
-use crate::{Diagnostic, Error, Parsed, PublicationDate, Record};
+use crate::{Date, Diagnostic, Error, Parsed, PublicationDate, Record};
 
 /// Parse `NBIB`-formatted text into zero or more [`Record`]s.
 ///
@@ -35,8 +35,9 @@ use crate::{Diagnostic, Error, Parsed, PublicationDate, Record};
 /// Every tag without a field is kept in [`Record::extras`] as `"nbib:{tag}"` (e.g. `"nbib:PMID"`,
 /// `"nbib:GR"`), one value per occurrence, with its continuation lines joined. Tags that are read
 /// but lose to another are dropped: `AU` when `FAU` is present, `BTI` when `TI` is present, `CTI`
-/// when `JT` is present, `LID` and `AID` values that are not the DOI, and dates in `DP` that
-/// cannot be read.
+/// when `JT` is present, and `LID` and `AID` values that are not the DOI. A `DP` that no year can
+/// be read from is kept as [`Date::Unparsed`] when no `DP` can be read, and written back as `DP`;
+/// a blank `DP` changes nothing.
 ///
 /// `NBIB` has no tag for the source database, a user's label or links, so [`Record::database`],
 /// [`Record::label`] and [`Record::urls`] are never set.
@@ -158,8 +159,10 @@ pub fn serialize(records: &[Record]) -> String {
             write_field(&mut buf, "FAU", author);
         }
 
-        if let Some(date) = record.date {
-            write_field(&mut buf, "DP", &format_date(date));
+        match &record.date {
+            Some(Date::Parsed(date)) => write_field(&mut buf, "DP", &format_date(*date)),
+            Some(Date::Unparsed(text)) => write_field(&mut buf, "DP", text),
+            None => {}
         }
 
         if let Some(journal) = &record.journal {
@@ -339,7 +342,7 @@ struct PendingRecord {
     book_title: Option<String>,
     fau_authors: Vec<String>,
     au_authors: Vec<String>,
-    date: Option<PublicationDate>,
+    date: Option<Date>,
     journal: Option<String>,
     /// Collection title (`CTI`), the series a book belongs to. Used as the journal when there is
     /// no `JT`.
@@ -366,7 +369,7 @@ impl PendingRecord {
             "CTI" => self.collection_title = Some(value.to_owned()),
             "FAU" => self.fau_authors.push(value.to_owned()),
             "AU" => self.au_authors.push(value.to_owned()),
-            "DP" => self.date = parse_date(value),
+            "DP" => update_date(&mut self.date, value, parse_date),
             "JT" => self.journal = Some(value.to_owned()),
             "LID" | "AID" => self.doi_candidates.push(value.to_owned()),
             "PG" => self.pages = Some(value.to_owned()),

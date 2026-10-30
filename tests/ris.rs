@@ -8,11 +8,12 @@ use std::fmt::Write as _;
 use test_strategy::{Arbitrary, proptest};
 
 use biblio::ris::{parse, serialize};
-use biblio::{Diagnostic, Error, PublicationDate, Record};
+use biblio::{Date, Diagnostic, Error, PublicationDate, Record};
 
 use common::{
-    IdentifierValues, arb_author, arb_blank, arb_date, arb_identifier_values, arb_keyword,
-    arb_pages, arb_raw_value, arb_text, arb_url, arb_volume, first_extra,
+    IdentifierValues, arb_author, arb_blank, arb_date, arb_digit_led_date, arb_identifier_values,
+    arb_keyword, arb_pages, arb_raw_value, arb_record_date, arb_text, arb_unreadable_date, arb_url,
+    arb_volume, first_extra, unparsed,
 };
 
 // -- Core parsing --
@@ -45,11 +46,11 @@ ER  -
     assert_eq!(r.authors, vec!["Doe, Jane", "Smith, John"]);
     assert_eq!(
         r.date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(9),
             day: Some(1),
-        })
+        }))
     );
     assert_eq!(r.journal.as_deref(), Some("Nature"));
     assert_eq!(r.doi.as_deref(), Some("10.1038/s41586-024-07386-0"));
@@ -111,11 +112,11 @@ ER  -
     );
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(1),
             day: Some(18),
-        })
+        }))
     );
     assert_eq!(records[0].doi.as_deref(), Some("10.1056/NEJMoa2031054"));
     assert_eq!(records[0].pages.as_deref(), Some("175-186"));
@@ -131,11 +132,11 @@ ER  -
     );
     assert_eq!(
         records[1].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(3),
             day: None,
-        })
+        }))
     );
     assert_eq!(records[1].isbn.as_deref(), Some("1546-170X"));
 }
@@ -250,11 +251,11 @@ ER  -
     let records = parse(input).unwrap().records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: None,
             day: None,
-        })
+        }))
     );
 }
 
@@ -269,11 +270,11 @@ ER  -
     let records = parse(input).unwrap().records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(9),
             day: None,
-        })
+        }))
     );
 }
 
@@ -288,11 +289,11 @@ ER  -
     let records = parse(input).unwrap().records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(9),
             day: Some(1),
-        })
+        }))
     );
 }
 
@@ -307,11 +308,11 @@ ER  -
     let records = parse(input).unwrap().records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2023,
             month: Some(6),
             day: None,
-        })
+        }))
     );
 }
 
@@ -1058,7 +1059,7 @@ fn arb_ris_record() -> impl Strategy<Value = Record> {
     (
         proptest::option::of(arb_text(80)),
         proptest::collection::vec(arb_author(), 0..5),
-        proptest::option::of(arb_date()),
+        proptest::option::of(arb_record_date(arb_date())),
         proptest::option::of(arb_text(60)),
         proptest::option::of("10\\.[0-9]{4}/[A-Za-z0-9().]{3,30}"), // no hyphens – would break page split
         proptest::option::of(arb_pages()),
@@ -1126,8 +1127,9 @@ fn date_round_trip(#[strategy(arb_date())] date: PublicationDate) {
         .unwrap()
         .records[0]
         .date
+        .clone()
         .unwrap();
-    prop_assert_eq!(date, reparsed);
+    prop_assert_eq!(Date::Parsed(date), reparsed);
 }
 
 /// Serialising a record and parsing the output gives back the same record.
@@ -1550,6 +1552,101 @@ fn identifiers_round_trip(#[strategy(arb_identifier_values())] listed: Identifie
     }
     let record = record_with(&tag_lines);
     prop_assert_eq!(record.isbn.as_deref(), Some(listed.lowest()));
+    let output = serialize(std::slice::from_ref(&record));
+    prop_assert_eq!(parse(&output).unwrap().records, vec![record]);
+}
+
+// -- Unreadable dates --
+
+/// A date no year can be read from is kept as its text, trimmed, and written back as `PY`.
+#[test]
+fn unreadable_date_kept_and_written_back() {
+    let record = record_with("PY  - in press  \n");
+    assert_eq!(record.date, Some(unparsed("in press")));
+    let output = serialize(std::slice::from_ref(&record));
+    assert!(output.contains("PY  - in press\n"), "{output}");
+    assert_eq!(parse(&output).unwrap().records, [record]);
+}
+
+/// A readable date wins over unreadable text, whichever tag comes first. Regression test: the
+/// last tag won, and unreadable text cleared the date.
+#[test]
+fn readable_date_wins_over_unreadable_text() {
+    for tag_lines in [
+        "PY  - 2020\nY1  - in press\n",
+        "Y1  - in press\nPY  - 2020\n",
+    ] {
+        assert_eq!(
+            record_with(tag_lines).date.as_ref().and_then(Date::year),
+            Some(2020),
+            "{tag_lines}"
+        );
+    }
+}
+
+/// A blank date tag leaves the date as it was, and alone gives none. Regression test: it cleared
+/// an earlier date.
+#[test]
+fn blank_date_tag_keeps_earlier_date() {
+    let record = record_with("PY  - 2020\nY1  -\n");
+    assert_eq!(record.date.as_ref().and_then(Date::year), Some(2020));
+    assert_eq!(record_with("PY  -   \n").date, None);
+}
+
+/// Any unreadable date is kept, written back and read again unchanged.
+#[proptest]
+fn unreadable_date_round_trips(#[strategy(arb_unreadable_date())] text: String) {
+    let record = record_with(&format!("PY  - {text}\n"));
+    prop_assert_eq!(&record.date, &Some(unparsed(&text)));
+    let output = serialize(std::slice::from_ref(&record));
+    prop_assert_eq!(parse(&output).unwrap().records, vec![record]);
+}
+
+/// A value of a `PY` or `Y1` tag: a readable year, unreadable text, or blank.
+fn arb_date_value() -> impl Strategy<Value = String> {
+    prop_oneof![
+        (1900_i32..2100).prop_map(|year| year.to_string()),
+        arb_unreadable_date(),
+        Just(String::new()),
+    ]
+}
+
+/// Any sequence of `PY` and `Y1` tags gives the last readable date, or else the last unreadable
+/// text, or else no date.
+#[proptest]
+fn date_tags_match_reference(
+    #[strategy(vec((select(vec!["PY", "Y1"]), arb_date_value()), 0..5))] tags: Vec<(
+        &'static str,
+        String,
+    )>,
+) {
+    let mut tag_lines = String::new();
+    for (tag, value) in &tags {
+        writeln!(tag_lines, "{tag}  - {value}").unwrap();
+    }
+    let readable = tags
+        .iter()
+        .rev()
+        .find_map(|(_, value)| value.parse::<i32>().ok());
+    let expected = match readable {
+        Some(year) => Some(Date::Parsed(PublicationDate {
+            year,
+            month: None,
+            day: None,
+        })),
+        None => tags
+            .iter()
+            .rev()
+            .find(|(_, value)| !value.is_empty())
+            .map(|(_, value)| Date::Unparsed(value.clone())),
+    };
+    prop_assert_eq!(record_with(&tag_lines).date, expected);
+}
+
+/// Any date text that starts with digits comes back the same when written and read again.
+#[proptest]
+fn digit_led_date_text_round_trips(#[strategy(arb_digit_led_date())] text: String) {
+    let record = record_with(&format!("PY  - {text}\\n"));
     let output = serialize(std::slice::from_ref(&record));
     prop_assert_eq!(parse(&output).unwrap().records, vec![record]);
 }

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use test_strategy::{Arbitrary, proptest};
 
 use biblio::csv::Layout;
-use biblio::{Diagnostic, Error, Parsed, PublicationDate, Record};
+use biblio::{Date, Diagnostic, Error, Parsed, PublicationDate, Record};
 
 /// `value` read as JSON into `T`.
 fn read<T: serde::de::DeserializeOwned>(value: Value) -> serde_json::Result<T> {
@@ -129,6 +129,63 @@ fn date_shape() {
     assert_eq!(
         serde_json::to_value(year_only).unwrap(),
         json!({"year": 2020, "month": null, "day": null})
+    );
+}
+
+/// A parsed `Date` is the object of its parts, and one that could not be read is its text.
+#[test]
+fn record_date_shape() {
+    let parsed = Date::Parsed(PublicationDate {
+        year: 2024,
+        month: Some(9),
+        day: None,
+    });
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap(),
+        json!({"year": 2024, "month": 9, "day": null})
+    );
+    let unparsed = Date::Unparsed("in press".to_owned());
+    assert_eq!(serde_json::to_value(&unparsed).unwrap(), json!("in press"));
+    assert_eq!(read::<Date>(json!("in press")).unwrap(), unparsed);
+    assert_eq!(
+        read::<Date>(json!({"year": 2024, "month": 9})).unwrap(),
+        parsed
+    );
+    let record = Record::builder().date(unparsed.clone()).build();
+    assert_eq!(
+        serde_json::to_value(&record).unwrap()["date"],
+        json!("in press")
+    );
+}
+
+/// A `Date` is read from a date object, an array of its three parts, or a string; any other value
+/// is rejected, with a message naming what was expected.
+#[test]
+fn record_date_read_from_object_array_or_string() {
+    assert_eq!(
+        read::<Date>(json!([2024, 9, 1])).unwrap(),
+        Date::Parsed(PublicationDate {
+            year: 2024,
+            month: Some(9),
+            day: Some(1),
+        })
+    );
+    for value in [
+        json!(2024),
+        json!(true),
+        json!({}),
+        json!({"year": 2020, "month": 256}),
+        json!([2024]),
+    ] {
+        let error = read::<Date>(value.clone()).unwrap_err().to_string();
+        assert!(
+            error.contains("a date object or a string"),
+            "{value}: {error}"
+        );
+    }
+    assert_eq!(
+        read::<Record>(json!(["t", [], "in press"])).unwrap().date,
+        Some(Date::Unparsed("in press".to_owned()))
     );
 }
 
@@ -330,9 +387,13 @@ struct GeneratedRecord {
     /// Authors, keywords and links.
     #[strategy([vec(any::<String>(), 0..4), vec(any::<String>(), 0..4), vec(any::<String>(), 0..4)])]
     lists: [Vec<String>; 3],
-    /// The date, with any year, month and day.
-    #[strategy(option::of((any::<i32>(), any::<Option<u8>>(), any::<Option<u8>>())))]
-    date: Option<(i32, Option<u8>, Option<u8>)>,
+    /// The date: parsed, with any year, month and day, or any text, including empty text.
+    #[strategy(option::of(prop_oneof![
+        (any::<i32>(), any::<Option<u8>>(), any::<Option<u8>>())
+            .prop_map(|(year, month, day)| Date::Parsed(PublicationDate { year, month, day })),
+        any::<String>().prop_map(Date::Unparsed),
+    ]))]
+    date: Option<Date>,
     /// Extras with any keys, each with any number of values.
     #[strategy(hash_map(any::<String>(), vec(any::<String>(), 0..4), 0..4))]
     extras: HashMap<String, Vec<String>>,
@@ -347,9 +408,7 @@ impl GeneratedRecord {
         let mut record = Record::default();
         record.title = title;
         record.authors = authors;
-        record.date = self
-            .date
-            .map(|(year, month, day)| PublicationDate { year, month, day });
+        record.date = self.date;
         record.journal = journal;
         record.doi = doi;
         record.pages = pages;

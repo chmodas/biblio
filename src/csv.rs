@@ -16,7 +16,7 @@ use crate::parse_util::{
     check_empty, non_blank, non_blank_values, own_extras, parsed, push_extra, report_missing_title,
     strip_byte_order_mark,
 };
-use crate::{Diagnostic, Error, Parsed, PublicationDate, Record};
+use crate::{Date, Diagnostic, Error, Parsed, PublicationDate, Record};
 
 /// The column layout of a CSV file.
 ///
@@ -276,8 +276,9 @@ pub fn parse(input: &str) -> Result<Parsed, Error> {
 /// columns can fill a field, the first non-blank one in the header wins and the others are kept in
 /// extras; the date is read from the date column when it holds a readable `YYYY`, `YYYY-MM` or
 /// `YYYY-MM-DD` (a month or day out of range is left out), and from the year column otherwise,
-/// which is then not kept. A date that cannot be read is dropped. A row whose cells are all blank
-/// is skipped.
+/// which is then not kept. When neither gives a date, the text of the date column, or else of the
+/// year column, is kept as [`Date::Unparsed`]; other date or year text that gives no date is kept
+/// in extras. A row whose cells are all blank is skipped.
 ///
 /// # Identifiers
 ///
@@ -430,8 +431,9 @@ fn read_row(
 
     let isbn = read_identifiers(layout, identifiers, &mut extras);
 
-    // The date column wins when it can be read, and the year column is then not kept. Text in
-    // either that gives no date is kept in extras.
+    // The date column wins when it can be read, and the year column is then not kept. When
+    // neither gives a date, the text of the date column, or else of the year column, is the date.
+    // Any other text in either that gives no date is kept in extras.
     let iso_date = value(Field::IsoDate).and_then(parse_iso_date);
     let year_date = || {
         value(Field::Year)
@@ -442,13 +444,20 @@ fn read_row(
                 day: None,
             })
     };
-    let date = iso_date.or_else(year_date);
-    if let (None, Some((text, index))) = (iso_date, values[Field::IsoDate as usize]) {
+    let parsed = iso_date.or_else(year_date);
+    let date_text = values[Field::IsoDate as usize].filter(|_| iso_date.is_none());
+    let year_text = values[Field::Year as usize].filter(|_| parsed.is_none());
+    let unparsed = date_text.or(year_text).filter(|_| parsed.is_none());
+    for (text, index) in [date_text, year_text]
+        .into_iter()
+        .flatten()
+        .filter(|&text| Some(text) != unparsed)
+    {
         push_extra(&mut extras, columns[index].key.clone(), text);
     }
-    if let (None, Some((text, index))) = (date, values[Field::Year as usize]) {
-        push_extra(&mut extras, columns[index].key.clone(), text);
-    }
+    let date = parsed
+        .map(Date::Parsed)
+        .or_else(|| unparsed.map(|(text, _)| Date::Unparsed(text.to_owned())));
 
     let urls = match (value(Field::Urls), value(Field::Link)) {
         (Some(list), _) => split_list(list),
@@ -697,7 +706,10 @@ pub fn serialize(records: &[Record]) -> String {
 /// break are quoted, with `"` doubled; rows end with `\r\n`, and no byte-order mark is written.
 /// With no records, only the header row is written.
 ///
-/// List values are joined with `; `, and blank ones are skipped. An extra's first value is written,
+/// A date that could not be read is written in the date column, or in the year column of a layout
+/// without one (`SyRF`) or when the date column would read the text as a date, as it would
+/// `2019-2020`; the year column reads only a whole year, so the text is read back unchanged. List
+/// values are joined with `; `, and blank ones are skipped. An extra's first value is written,
 /// because a cell holds one value; extras of other formats are not written. An extra that the
 /// layout would read into a field, such as a date that could not be read, is written in that
 /// field's column when the record leaves it empty. The identifiers listed beside [`Record::isbn`]
@@ -793,7 +805,11 @@ fn field_cell(layout: Layout, field: Field, record: &Record) -> Option<String> {
     }
     match (own, beside.next().map(str::to_owned)) {
         (_, Some(beside))
-            if field == Field::IsoDate && record.date.is_some_and(|date| date.month.is_none()) =>
+            if field == Field::IsoDate
+                && matches!(
+                    record.date,
+                    Some(Date::Parsed(PublicationDate { month: None, .. }))
+                ) =>
         {
             Some(beside)
         }
@@ -820,8 +836,23 @@ fn cell(layout: Layout, field: Field, record: &Record) -> Option<String> {
     match field {
         Field::Title => record.title.clone(),
         Field::Authors => list(&record.authors),
-        Field::IsoDate => record.date.map(|date| date.to_string()),
-        Field::Year => record.date.map(|date| date.year.to_string()),
+        // Text that is not a date goes to the date column, unless that column would read it as
+        // one: then, or when the layout has no date column, it goes to the year column, which
+        // reads only a whole year.
+        Field::IsoDate => match &record.date {
+            Some(Date::Unparsed(text)) if parse_iso_date(text).is_some() => None,
+            date => date.as_ref().map(Date::to_string),
+        },
+        Field::Year => match &record.date {
+            Some(Date::Parsed(date)) => Some(date.year.to_string()),
+            Some(Date::Unparsed(text))
+                if layout.column_name(Field::IsoDate).is_empty()
+                    || parse_iso_date(text).is_some() =>
+            {
+                Some(text.clone())
+            }
+            _ => None,
+        },
         Field::Journal => record.journal.clone(),
         Field::Doi => record.doi.clone(),
         Field::Pages => record.pages.clone(),

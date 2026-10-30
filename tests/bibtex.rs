@@ -2,16 +2,17 @@ mod common;
 
 use proptest::collection::vec;
 use proptest::prelude::*;
-use proptest::sample::subsequence;
+use proptest::sample::{select, subsequence};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use test_strategy::{Arbitrary, proptest};
 
 use biblio::bibtex::{parse, serialize};
-use biblio::{Diagnostic, Error, PublicationDate, Record};
+use biblio::{Date, Diagnostic, Error, PublicationDate, Record};
 
 use common::{
-    IdentifierValues, arb_blank, arb_date, arb_identifier_values, arb_keyword, arb_url, first_extra,
+    IdentifierValues, arb_blank, arb_date, arb_digit_led_date, arb_identifier_values, arb_keyword,
+    arb_record_date, arb_unreadable_date, arb_url, first_extra, unparsed,
 };
 
 // -- Core parsing --
@@ -41,11 +42,11 @@ fn single_entry() {
     assert_eq!(r.authors, vec!["Doe, Jane", "Smith, John"]);
     assert_eq!(
         r.date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: None,
             day: None,
-        })
+        }))
     );
     assert_eq!(r.journal.as_deref(), Some("Nature"));
     assert_eq!(r.doi.as_deref(), Some("10.1038/s41586-024-07386-0"));
@@ -175,11 +176,11 @@ fn date_year_only() {
     let records = parse(input).unwrap().records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: None,
             day: None,
-        })
+        }))
     );
 }
 
@@ -194,11 +195,11 @@ fn date_full_iso() {
     let records = parse(input).unwrap().records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(9),
             day: Some(1),
-        })
+        }))
     );
 }
 
@@ -211,7 +212,7 @@ fn date_between() {
 }
 ";
     let records = parse(input).unwrap().records;
-    assert_eq!(records[0].date.unwrap().year, 2020);
+    assert_eq!(records[0].date.as_ref().and_then(Date::year).unwrap(), 2020);
 }
 
 #[test]
@@ -223,7 +224,7 @@ fn date_after() {
 }
 ";
     let records = parse(input).unwrap().records;
-    assert_eq!(records[0].date.unwrap().year, 2020);
+    assert_eq!(records[0].date.as_ref().and_then(Date::year).unwrap(), 2020);
 }
 
 #[test]
@@ -235,7 +236,7 @@ fn date_before() {
 }
 ";
     let records = parse(input).unwrap().records;
-    assert_eq!(records[0].date.unwrap().year, 2024);
+    assert_eq!(records[0].date.as_ref().and_then(Date::year).unwrap(), 2024);
 }
 
 #[test]
@@ -249,21 +250,25 @@ fn date_unparseable_chunks() {
     let records = parse(input).unwrap().records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2020,
             month: None,
             day: None,
-        })
+        }))
     );
 }
 
-/// A `date` that is not a date, either blank or not starting with a year, gives no date.
+/// A blank `date` gives no date, and one that does not start with a year is kept as its text.
 #[test]
-fn date_without_year_ignored() {
-    for date in ["", " ", "in press"] {
+fn date_without_year_kept_as_text() {
+    for (date, expected) in [
+        ("", None),
+        (" ", None),
+        (" in press ", Some(unparsed("in press"))),
+    ] {
         let input = format!("@article{{k, title = {{T}}, date = {{{date}}}}}\n");
         let records = parse(&input).unwrap().records;
-        assert_eq!(records[0].date, None, "date = {{{date}}}");
+        assert_eq!(records[0].date, expected, "date = {{{date}}}");
     }
 }
 
@@ -287,11 +292,11 @@ fn unreadable_date_falls_back_to_year() {
         let records = parse(&input).unwrap().records;
         assert_eq!(
             records[0].date,
-            Some(PublicationDate {
+            Some(Date::Parsed(PublicationDate {
                 year: 2020,
                 month: None,
                 day: None,
-            }),
+            })),
             "date = {{{date}}}"
         );
         assert_eq!(first_extra(&records[0], "bibtex:year"), None);
@@ -299,13 +304,13 @@ fn unreadable_date_falls_back_to_year() {
     }
 }
 
-/// When neither `date` nor `year` can be read, there is no date.
+/// When neither `date` nor `year` can be read, the text of `date` is kept.
 #[test]
-fn unreadable_date_and_year_give_no_date() {
+fn unreadable_date_text_preferred_over_year_text() {
     let records = parse("@article{k, title = {T}, date = {in press}, year = {n.d.}}\n")
         .unwrap()
         .records;
-    assert_eq!(records[0].date, None);
+    assert_eq!(records[0].date, Some(unparsed("in press")));
 }
 
 /// A `date` that can be read wins over a different `year`, including free text that starts with
@@ -323,16 +328,16 @@ fn readable_date_wins_over_year() {
     .records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(9),
             day: Some(1),
-        })
+        }))
     );
-    assert_eq!(records[1].date.map(|date| date.year), Some(2021));
-    assert_eq!(records[2].date.map(|date| date.year), Some(-44));
-    assert_eq!(records[3].date.map(|date| date.year), Some(2021));
-    assert_eq!(records[4].date.map(|date| date.year), Some(2021));
+    assert_eq!(records[1].date.as_ref().and_then(Date::year), Some(2021));
+    assert_eq!(records[2].date.as_ref().and_then(Date::year), Some(-44));
+    assert_eq!(records[3].date.as_ref().and_then(Date::year), Some(2021));
+    assert_eq!(records[4].date.as_ref().and_then(Date::year), Some(2021));
 }
 
 /// A `date` whose text starts with something other than a year gives way to the `year`, whatever
@@ -344,7 +349,7 @@ fn date_not_starting_with_a_year_gives_the_year(
 ) {
     let input = format!("@article{{k, title = {{T}}, date = {{{date}}}, year = {{{year}}}}}\n");
     let records = parse(&input).unwrap().records;
-    prop_assert_eq!(records[0].date.map(|d| d.year), Some(year));
+    prop_assert_eq!(records[0].date.as_ref().and_then(Date::year), Some(year));
 }
 
 /// A `crossref` child of a type that inherits its parent's date takes the parent's date over its
@@ -352,8 +357,12 @@ fn date_not_starting_with_a_year_gives_the_year(
 /// cannot be read. A child of a type that inherits no date keeps its own `year`.
 #[test]
 fn crossref_child_takes_the_parents_date() {
-    let year_of_child =
-        |input: &str| -> Option<i32> { parse(input).unwrap().records[1].date.map(|d| d.year) };
+    let year_of_child = |input: &str| -> Option<i32> {
+        parse(input).unwrap().records[1]
+            .date
+            .as_ref()
+            .and_then(Date::year)
+    };
     assert_eq!(
         year_of_child(
             "@proceedings{p, title = {P}, date = {2019}}\n\
@@ -377,19 +386,22 @@ fn crossref_child_takes_the_parents_date() {
     );
 }
 
-/// A `year` that is not a number gives no date.
+/// A `year` that is not a number is kept as its text.
 #[test]
-fn year_not_a_number_ignored() {
+fn year_not_a_number_kept() {
     let records = parse("@article{k, title = {T}, year = {in press}}\n")
         .unwrap()
         .records;
-    assert_eq!(records[0].date, None);
+    assert_eq!(records[0].date, Some(unparsed("in press")));
 }
 
 /// The date `date` gives in an entry that also has a different `year`.
 fn date_of(date: &str) -> Option<PublicationDate> {
     let input = format!("@article{{k, title = {{T}}, date = {{{date}}}, year = {{1999}}}}\n");
-    parse(&input).unwrap().records[0].date
+    parse(&input).unwrap().records[0]
+        .date
+        .as_ref()
+        .and_then(Date::parsed)
 }
 
 /// A year written with a sign and two digits is read as written, with the month and day given,
@@ -1538,14 +1550,14 @@ fn arb_bibtex_record() -> impl Strategy<Value = Record> {
                 .prop_map(|(last, first)| format!("{last}, {first}")),
             0..5,
         ),
-        proptest::option::of(arb_date().prop_map(|d| {
+        proptest::option::of(arb_record_date(arb_date().prop_map(|d| {
             // BibTeX year field only stores year
             PublicationDate {
                 year: d.year,
                 month: None,
                 day: None,
             }
-        })),
+        }))),
         proptest::option::of(arb_bib_text(60)),
         proptest::option::of("10\\.[0-9]{4}/[A-Za-z0-9().]{3,20}"),
         // Pages: biblatex parses numeric ranges lossily (strips leading zeros,
@@ -3188,7 +3200,7 @@ fn years(parsed: &biblio::Parsed) -> Vec<Option<i32>> {
     parsed
         .records
         .iter()
-        .map(|record| record.date.map(|date| date.year))
+        .map(|record| record.date.as_ref().and_then(Date::year))
         .collect()
 }
 
@@ -3376,27 +3388,6 @@ fn date_copied_through_an_entry_without_a_date_dropped() {
             field: "date".to_owned(),
         }]
     );
-}
-
-/// A date whose day is unknown, in a month of fewer than 31 days, is written by the parser as a
-/// range ending on day 31 when an entry inherits it. The child cannot read that range, so it has
-/// no date, and the parent keeps its own.
-#[test]
-fn inherited_unknown_day_in_a_short_month_unread() {
-    let parsed = parse_hostile(
-        "@proceedings{g, title = {G}, date = {2021-04-XX}}\n\
-         @inproceedings{p, title = {P}, crossref = {g}}\n",
-    );
-    assert_eq!(parsed.diagnostics, Vec::<Diagnostic>::new());
-    assert_eq!(
-        parsed.records[0].date,
-        Some(PublicationDate {
-            year: 2021,
-            month: Some(4),
-            day: Some(1),
-        })
-    );
-    assert_eq!(parsed.records[1].date, None);
 }
 
 /// When a further entry reads that inherited date again while resolving, the parser would panic,
@@ -3648,4 +3639,158 @@ fn identifiers_round_trip(
     prop_assert_eq!(kept, listed);
     let output = serialize(std::slice::from_ref(&record));
     prop_assert_eq!(parse(&output).unwrap().records, vec![record]);
+}
+
+// -- Unreadable dates --
+
+/// An unreadable date is written back as `date`, and read again unchanged, wherever it was read
+/// from.
+#[test]
+fn unreadable_date_written_back_as_date() {
+    for field in ["date", "year"] {
+        let record = record_of(&format!("  {field} = {{in press}},\n"));
+        assert_eq!(record.date, Some(unparsed("in press")), "{field}");
+        let output = serialize(std::slice::from_ref(&record));
+        assert!(output.contains("  date = {in press},\n"), "{output}");
+        assert_eq!(parse(&output).unwrap().records, [record]);
+    }
+}
+
+/// A readable `year` wins over a `date` that cannot be read, wherever each appears.
+#[test]
+fn readable_year_wins_over_unreadable_date() {
+    for fields in [
+        "  date = {in press},\n  year = {2020},\n",
+        "  year = {2020},\n  date = {in press},\n",
+    ] {
+        assert_eq!(
+            record_of(fields).date.as_ref().and_then(Date::year),
+            Some(2020),
+            "{fields}"
+        );
+    }
+}
+
+/// A `crossref` child inherits its parent's unreadable `date`, which wins over the child's own
+/// `year`, because the underlying parser drops that `year` while resolving. Written and read
+/// again, the parent and child come back the same, and the file is still read as a whole: another
+/// child still inherits its parent's title as its `booktitle`.
+#[test]
+fn crossref_child_inherits_unreadable_date() {
+    let input = "@proceedings{p, title = {P}, date = {in press}}\n\
+                 @inproceedings{c, title = {C}, year = {2020}, crossref = {p}}\n\
+                 @proceedings{q, title = {Q}, year = {2021}}\n\
+                 @inproceedings{d, title = {D}, crossref = {q}}\n";
+    let parsed = parse(input).unwrap();
+    assert_eq!(parsed.diagnostics, Vec::new());
+    assert_eq!(parsed.records[1].date, Some(unparsed("in press")));
+    assert_eq!(parsed.records[3].extras["bibtex:booktitle"], ["Q"]);
+    let output = serialize(&parsed.records);
+    let again = parse(&output).unwrap();
+    assert_eq!(again.diagnostics, Vec::new());
+    assert_eq!(again.records[1].date, Some(unparsed("in press")));
+    assert_eq!(again.records[3].extras["bibtex:booktitle"], ["Q"]);
+}
+
+/// Any unreadable date is kept, written back and read again unchanged.
+#[proptest]
+fn unreadable_date_round_trips(
+    #[strategy(arb_unreadable_date())] text: String,
+    #[strategy(select(vec!["date", "year"]))] field: &'static str,
+) {
+    let record = record_of(&format!("  {field} = {{{text}}},\n"));
+    prop_assert_eq!(&record.date, &Some(unparsed(&text)));
+    let output = serialize(std::slice::from_ref(&record));
+    prop_assert_eq!(parse(&output).unwrap().records, vec![record]);
+}
+
+/// A `year` that is not a number is read by the rules of `date`, so text that starts with a year,
+/// a range or a year with unknown digits gives a date, as it would in `date`, and the record
+/// comes back the same when written and read again. Regression test: it was kept as text, and
+/// written back as a `date` that gave a date.
+#[test]
+fn year_text_read_like_date() {
+    for (text, year) in [
+        ("2020 in press", 2020),
+        ("2019/2020", 2019),
+        ("19XX", 1900),
+        ("1999 [2000]", 1999),
+    ] {
+        let record = record_of(&format!("  year = {{{text}}},\n"));
+        assert_eq!(
+            record.date.as_ref().and_then(Date::year),
+            Some(year),
+            "{text}"
+        );
+        let output = serialize(std::slice::from_ref(&record));
+        assert_eq!(parse(&output).unwrap().records, [record], "{output}");
+    }
+}
+
+/// A child that inherits a date with an unknown day, in a month of fewer than 31 days, gets the
+/// year and month of that date, and the parent keeps its own date. Regression test: the child got
+/// the range the underlying parser writes for it, which it cannot read, as text.
+#[test]
+fn inherited_unknown_day_gives_year_and_month() {
+    let parsed = parse(
+        "@proceedings{g, title = {G}, date = {2021-04-XX}}\n\
+         @inproceedings{p, title = {P}, crossref = {g}}\n",
+    )
+    .unwrap();
+    let expected = Some(Date::Parsed(PublicationDate {
+        year: 2021,
+        month: Some(4),
+        day: None,
+    }));
+    assert_eq!(parsed.diagnostics, Vec::<Diagnostic>::new());
+    assert_eq!(
+        parsed.records[0].date,
+        Some(Date::Parsed(PublicationDate {
+            year: 2021,
+            month: Some(4),
+            day: Some(1),
+        }))
+    );
+    assert_eq!(parsed.records[1].date, expected);
+}
+
+/// Only a range from the first to the 31st of the same month gives that month: a range the
+/// underlying parser cannot read whose ends are in different months is kept as text.
+#[test]
+fn unreadable_range_across_months_kept_as_text() {
+    let record = record_of("  date = {2021-04-01/2021-06-31},\n");
+    assert_eq!(record.date, Some(unparsed("2021-04-01/2021-06-31")));
+}
+
+/// An entry that takes its date from an `xdata` entry loses its own `year`, as a `crossref` child
+/// does, so the `xdata` entry's unreadable `date` wins over it.
+#[test]
+fn xdata_unreadable_date_wins_over_own_year() {
+    let parsed = parse(
+        "@xdata{x, date = {in press}}\n\
+         @article{c, title = {C}, xdata = {x}, year = {2020}}\n",
+    )
+    .unwrap();
+    assert_eq!(parsed.records[0].date, Some(unparsed("in press")));
+}
+
+/// Any date text that starts with digits, read from `date` or `year`, gives the same year, or the
+/// same text, when written and read again. The month of a date is written as `month`, which is
+/// not read back, so only the year of a parsed date is compared.
+#[proptest]
+fn digit_led_date_text_round_trips(
+    #[strategy(arb_digit_led_date())] text: String,
+    #[strategy(select(vec!["date", "year"]))] field: &'static str,
+) {
+    /// The year of a parsed date, or the text of one that could not be read.
+    fn year_or_text(record: &Record) -> Option<Result<i32, String>> {
+        match record.date.as_ref()? {
+            Date::Parsed(date) => Some(Ok(date.year)),
+            Date::Unparsed(text) => Some(Err(text.clone())),
+        }
+    }
+    let record = record_of(&format!("  {field} = {{{text}}},\n"));
+    let output = serialize(std::slice::from_ref(&record));
+    let again = parse(&output).unwrap().records.remove(0);
+    prop_assert_eq!(year_or_text(&again), year_or_text(&record));
 }

@@ -58,7 +58,7 @@ let rec = Record::builder()
 
 `Record`, `Parsed`, `Diagnostic` and `Error` are `#[non_exhaustive]`, so fields and variants can be added without breaking your code: build records with the builder, and give a `match` on `Diagnostic` or `Error` a wildcard arm.
 
-The title is optional, because some records have none. Every field without a slot of its own lands in `extras: HashMap<String, Vec<String>>`, keyed by format and tag (`"ris:N1"`, `"nbib:PMID"`, `"bibtex:note"`, `"endnote:urls/pdf-urls/url"`, …) with its values in order, so fields without a slot are no longer dropped. Each serialiser writes back only the extras of its own format: converting BibTeX to RIS keeps the BibTeX-only fields on the record but does not write them into the RIS.
+The title is optional, because some records have none. The date is a `Date`: `Date::Parsed(PublicationDate)`, or `Date::Unparsed(String)` for text such as `in press` from which no year could be read; every format keeps that text and writes it back. Every field without a slot of its own lands in `extras: HashMap<String, Vec<String>>`, keyed by format and tag (`"ris:N1"`, `"nbib:PMID"`, `"bibtex:note"`, `"endnote:urls/pdf-urls/url"`, …) with its values in order, so fields without a slot are no longer dropped. Each serialiser writes back only the extras of its own format: converting BibTeX to RIS keeps the BibTeX-only fields on the record but does not write them into the RIS.
 
 ## CSV
 
@@ -107,7 +107,7 @@ for diagnostic in &parsed.diagnostics {
 
 ## Optional features
 
-- **`serde`**: `Serialize` and `Deserialize` for `Record`, `PublicationDate`, `Parsed`, `Diagnostic`, `Error` and `csv::Layout`, so parse results can be sent as JSON. Diagnostics and errors are objects tagged by `kind` (`{"kind": "missing_title", "line": 3}`), and CSV layouts are lower-case strings. A record is an object with a member for every field; when reading, missing members take their empty value and unknown ones are ignored.
+- **`serde`**: `Serialize` and `Deserialize` for `Record`, `Date`, `PublicationDate`, `Parsed`, `Diagnostic`, `Error` and `csv::Layout`, so parse results can be sent as JSON. Diagnostics and errors are objects tagged by `kind` (`{"kind": "missing_title", "line": 3}`), and CSV layouts are lower-case strings. A record is an object with a member for every field; when reading, missing members take their empty value and unknown ones are ignored. A date is a `{"year", "month", "day"}` object, or a string for one that could not be read (`"in press"`).
 
 ```sh
 cargo add biblio --features serde

@@ -6,11 +6,12 @@ use std::fmt::Write as _;
 use test_strategy::proptest;
 
 use biblio::endnote_xml::{parse, serialize};
-use biblio::{Diagnostic, Error, PublicationDate, Record};
+use biblio::{Date, Diagnostic, Error, PublicationDate, Record};
 
 use common::{
-    IdentifierValues, arb_author, arb_blank, arb_date, arb_identifier_values, arb_keyword,
-    arb_pages, arb_url, arb_volume, first_extra,
+    IdentifierValues, arb_author, arb_blank, arb_date, arb_digit_led_date, arb_identifier_values,
+    arb_keyword, arb_pages, arb_record_date, arb_unreadable_date, arb_url, arb_volume, first_extra,
+    unparsed,
 };
 
 // -- Core parsing --
@@ -48,11 +49,11 @@ fn single_record() {
     assert_eq!(r.authors, vec!["Doe, Jane", "Smith, John"]);
     assert_eq!(
         r.date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: None,
             day: None,
-        })
+        }))
     );
     assert_eq!(r.journal.as_deref(), Some("Nature"));
     assert_eq!(r.doi.as_deref(), Some("10.1038/s41586-024-07386-0"));
@@ -236,8 +237,9 @@ fn no_contributors() {
 
 // -- Dates --
 
+/// A year that is not a number is kept as its text. Regression test: it was dropped.
 #[test]
-fn date_non_numeric_ignored() {
+fn non_numeric_year_kept() {
     let input = r"<xml><records>
 <record>
   <titles><title>Test</title></titles>
@@ -246,7 +248,7 @@ fn date_non_numeric_ignored() {
 </records></xml>";
 
     let records = parse(input).unwrap().records;
-    assert_eq!(records[0].date, None);
+    assert_eq!(records[0].date, Some(unparsed("forthcoming")));
 }
 
 #[test]
@@ -261,11 +263,11 @@ fn date_year_only() {
     let records = parse(input).unwrap().records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: None,
             day: None,
-        })
+        }))
     );
 }
 
@@ -788,14 +790,14 @@ fn arb_endnote_record() -> impl Strategy<Value = Record> {
     (
         proptest::option::of(arb_xml_text(80)),        // title
         proptest::collection::vec(arb_author(), 0..5), // authors
-        proptest::option::of(arb_date().prop_map(|d| {
+        proptest::option::of(arb_record_date(arb_date().prop_map(|d| {
             // EndNote XML only stores year
             PublicationDate {
                 year: d.year,
                 month: None,
                 day: None,
             }
-        })),
+        }))),
         proptest::option::of(arb_xml_text(60)), // journal
         proptest::option::of("10\\.[0-9]{4}/[A-Za-z0-9().]{3,20}"), // doi
         proptest::option::of(arb_pages()),
@@ -1173,4 +1175,51 @@ fn identifier_without_candidates_is_none() {
     for element in ["<isbn>&#xD;</isbn>", "<isbn>   </isbn>", "<isbn>;</isbn>"] {
         assert_eq!(parse_record(element).isbn, None, "{element}");
     }
+}
+
+// -- Unreadable dates --
+
+/// An unreadable year is written back in `dates/year`, and read again unchanged.
+#[test]
+fn unreadable_date_written_back() {
+    let record = parse_record("<dates><year> in press </year></dates>");
+    assert_eq!(record.date, Some(unparsed("in press")));
+    let output = serialize(std::slice::from_ref(&record));
+    assert!(
+        output.contains("<dates><year>in press</year></dates>"),
+        "{output}"
+    );
+    assert_eq!(parse(&output).unwrap().records, [record]);
+}
+
+/// A readable year wins over unreadable text, whichever element comes first.
+#[test]
+fn readable_year_wins_over_unreadable_text() {
+    for body in [
+        "<dates><year>2020</year><year>in press</year></dates>",
+        "<dates><year>in press</year><year>2020</year></dates>",
+    ] {
+        assert_eq!(
+            parse_record(body).date.as_ref().and_then(Date::year),
+            Some(2020),
+            "{body}"
+        );
+    }
+}
+
+/// Any unreadable date is kept, written back and read again unchanged.
+#[proptest]
+fn unreadable_date_round_trips(#[strategy(arb_unreadable_date())] text: String) {
+    let record = parse_record(&format!("<dates><year>{text}</year></dates>"));
+    prop_assert_eq!(&record.date, &Some(unparsed(&text)));
+    let output = serialize(std::slice::from_ref(&record));
+    prop_assert_eq!(parse(&output).unwrap().records, vec![record]);
+}
+
+/// Any date text that starts with digits comes back the same when written and read again.
+#[proptest]
+fn digit_led_date_text_round_trips(#[strategy(arb_digit_led_date())] text: String) {
+    let record = parse_record(&format!("<dates><year>{text}</year></dates>"));
+    let output = serialize(std::slice::from_ref(&record));
+    prop_assert_eq!(parse(&output).unwrap().records, vec![record]);
 }

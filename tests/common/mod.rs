@@ -2,7 +2,7 @@
 
 use proptest::prelude::*;
 
-use biblio::{PublicationDate, Record};
+use biblio::{Date, PublicationDate, Record};
 
 /// Printable ASCII without `\n` `\r` – safe for single-line bibliographic values.
 pub const VALUE_CHARS: &str = "[A-Za-z0-9 .,;:!?'\"()\\[\\]{}/<>@#$%^&*+=_~-]";
@@ -185,4 +185,41 @@ pub fn arb_identifier_values() -> impl Strategy<Value = IdentifierValues> {
             values,
         }
     })
+}
+
+/// A date that no format can read a year from, as exports write one: a word starting with a
+/// letter, perhaps not ASCII, then up to three more words separated by single spaces, such as
+/// `in press`, `n.d.` or `Spring 2020`. It holds no line break, brace, `--` or `X`, which some
+/// formats read as an unknown digit, and is never `NA`, which generic CSV reads as blank.
+pub fn arb_unreadable_date() -> impl Strategy<Value = String> {
+    "[A-WYZa-wyzéß][A-WYZa-wyzéß.]{0,8}(-[A-WYZa-wyzéß.]{1,8})?( [A-WYZa-wyzéß0-9.]{1,8}(-[A-WYZa-wyzéß0-9.]{1,8})?){0,3}"
+        .prop_filter("NA is blank in generic CSV", |text| text != "NA")
+}
+
+/// The date of text that could not be read.
+pub fn unparsed(text: &str) -> Date {
+    Date::Unparsed(text.to_owned())
+}
+
+/// A record's date: mostly a readable one from `parsed`, sometimes text no format can read.
+pub fn arb_record_date(
+    parsed: impl Strategy<Value = PublicationDate>,
+) -> impl Strategy<Value = Date> {
+    prop_oneof![
+        3 => parsed.prop_map(Date::Parsed),
+        1 => arb_unreadable_date().prop_map(Date::Unparsed),
+    ]
+}
+
+/// Date text that starts with digits but that some format cannot read as a date, as exports write
+/// it: year ranges, a year and a word, a year and a month, a year with unknown digits.
+pub fn arb_digit_led_date() -> impl Strategy<Value = String> {
+    prop_oneof![
+        "(19|20)[0-9]{2}[-/](19|20)[0-9]{2}",
+        "(19|20)[0-9]{2} [a-z]{2,8}",
+        "(19|20)[0-9]{2}-[0-9]{2}",
+        "(19|20)[0-9]{2}-",
+        "(19|20)XX",
+        "(19|20)[0-9]{2} \\[(19|20)[0-9]{2}\\]",
+    ]
 }

@@ -39,9 +39,9 @@
 //!
 //! # Features
 //!
-//! - `serde`: `Serialize` and `Deserialize` for [`Record`], [`PublicationDate`], [`Parsed`],
-//!   [`Diagnostic`], [`Error`] and [`csv::Layout`], so parse results can be sent as JSON.
-//!   Diagnostics and errors are tagged by a `kind` member:
+//! - `serde`: `Serialize` and `Deserialize` for [`Record`], [`Date`], [`PublicationDate`],
+//!   [`Parsed`], [`Diagnostic`], [`Error`] and [`csv::Layout`], so parse results can be sent as
+//!   JSON. Diagnostics and errors are tagged by a `kind` member:
 //!
 //! ```
 //! # #[cfg(feature = "serde")]
@@ -68,4 +68,4 @@ pub mod ris;
 pub use decode::{Decoded, Encoding, decode};
 pub use error::Error;
 pub use parsed::{Diagnostic, Parsed};
-pub use record::{PublicationDate, Record, RecordBuilder};
+pub use record::{Date, PublicationDate, Record, RecordBuilder};
