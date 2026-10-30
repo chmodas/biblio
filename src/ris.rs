@@ -15,9 +15,9 @@ use crate::identifier;
 use crate::parse_util::{
     append_to_last, append_to_opt, check_empty, first_non_blank, non_blank, non_blank_values,
     normalize_line_endings, own_extras, parsed, push_extra, report_missing_title,
-    strip_byte_order_mark,
+    strip_byte_order_mark, update_date,
 };
-use crate::{Diagnostic, Error, Parsed, PublicationDate, Record};
+use crate::{Date, Diagnostic, Error, Parsed, PublicationDate, Record};
 
 /// Parse `RIS`-formatted text into zero or more [`Record`]s.
 ///
@@ -35,9 +35,16 @@ use crate::{Diagnostic, Error, Parsed, PublicationDate, Record};
 /// Every tag without a field is kept in [`Record::extras`] as `"ris:{tag}"`, one value per
 /// occurrence, with its continuation lines joined; the record type from `TY` is kept as `"ris:TY"`.
 /// Tags that are read but lose to another are dropped: `T1` when `TI` is present, `Y1` and `PY`
-/// (the last one wins), all but the last `DB` and `LB`, and journal tags that lose to a
-/// preferred one. So are dates in `PY` or `Y1` that cannot be read. The database from `DB` is kept
-/// in [`Record::database`], and the label from `LB` in [`Record::label`].
+/// that lose to another, all but the last `DB` and `LB`, and journal tags that lose to a
+/// preferred one. The database from `DB` is kept in [`Record::database`], and the label from `LB`
+/// in [`Record::label`].
+///
+/// # Date
+///
+/// The date is read from `PY` and `Y1`, wherever they appear: the last one a year can be read
+/// from wins. When none can be read, the last one that is not blank is kept as
+/// [`Date::Unparsed`]. A blank one changes nothing, and continuation lines of either are
+/// ignored.
 ///
 /// # Keywords and links
 ///
@@ -138,7 +145,8 @@ pub fn parse(input: &str) -> Result<Parsed, Error> {
 /// are split into `SP`/`EP` tags on hyphens or en-dashes. Other `ris:` extras are written as tags
 /// after the fields, sorted by tag; keys that are not two-character tags, and tags the parser reads
 /// into fields, are skipped. The exception is `ris:SN`, the identifiers listed beside
-/// [`Record::isbn`], which are written as `SN` lines after it. Extras of other formats are not
+/// [`Record::isbn`], which are written as `SN` lines after it. A date that could not be read is
+/// written as `PY` with its text. Extras of other formats are not
 /// written.
 #[must_use]
 pub fn serialize(records: &[Record]) -> String {
@@ -163,8 +171,10 @@ pub fn serialize(records: &[Record]) -> String {
             write_tag(&mut buf, "AU", author);
         }
 
-        if let Some(date) = record.date {
-            write_tag(&mut buf, "PY", &format_date(date));
+        match &record.date {
+            Some(Date::Parsed(date)) => write_tag(&mut buf, "PY", &format_date(*date)),
+            Some(Date::Unparsed(text)) => write_tag(&mut buf, "PY", text),
+            None => {}
         }
 
         if let Some(journal) = &record.journal {
@@ -345,7 +355,7 @@ struct PendingRecord {
     ti_title: Option<String>,
     t1_title: Option<String>,
     authors: Vec<String>,
-    date: Option<PublicationDate>,
+    date: Option<Date>,
     /// The value of each journal tag, indexed like [`JOURNAL_TAGS`]. The journal is chosen from
     /// these in [`PendingRecord::finish`].
     journals: [Option<String>; JOURNAL_TAGS.len()],
@@ -375,7 +385,7 @@ impl PendingRecord {
                 "TI" => self.ti_title = Some(value.to_owned()),
                 "T1" => self.t1_title = Some(value.to_owned()),
                 "AU" | "A1" => self.authors.push(value.to_owned()),
-                "PY" | "Y1" => self.date = parse_date(value),
+                "PY" | "Y1" => update_date(&mut self.date, value, parse_date),
                 "DO" => self.doi = Some(value.to_owned()),
                 "SP" => self.start_page = Some(value.to_owned()),
                 "EP" => self.end_page = Some(value.to_owned()),

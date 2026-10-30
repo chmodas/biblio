@@ -14,9 +14,9 @@ use quick_xml::{Reader, Writer};
 use crate::identifier;
 use crate::parse_util::{
     check_empty, non_blank, non_blank_values, own_extras, parsed, push_extra, report_missing_title,
-    strip_byte_order_mark,
+    strip_byte_order_mark, update_date,
 };
-use crate::{Diagnostic, Error, Parsed, PublicationDate, Record};
+use crate::{Date, Diagnostic, Error, Parsed, PublicationDate, Record};
 
 /// Parse `EndNote XML` text into zero or more [`Record`]s.
 ///
@@ -44,8 +44,8 @@ use crate::{Diagnostic, Error, Parsed, PublicationDate, Record};
 /// `urls/related-urls/url` one link to [`Record::urls`]; their values are trimmed and blank ones
 /// dropped, while other links, such as `urls/pdf-urls/url`, stay extras. Only elements without
 /// child elements hold values, and empty ones are skipped. Attributes, such as the name in
-/// `<ref-type name="Journal Article">`, are not kept. Dates in `dates/year` that cannot be read are
-/// dropped.
+/// `<ref-type name="Journal Article">`, are not kept. Text in `dates/year` that is not a year is
+/// kept as [`Date::Unparsed`] when no `dates/year` holds one, and written back there.
 ///
 /// # Identifiers
 ///
@@ -311,9 +311,13 @@ fn write_record(writer: &mut Writer<Vec<u8>>, record: &Record) {
         let _ = writer.write_event(Event::End(BytesEnd::new("contributors")));
     }
 
-    if let Some(date) = record.date {
+    if let Some(date) = &record.date {
+        let year = match date {
+            Date::Parsed(date) => date.year.to_string(),
+            Date::Unparsed(text) => text.clone(),
+        };
         let _ = writer.write_event(Event::Start(BytesStart::new("dates")));
-        write_simple_element(writer, "year", &date.year.to_string());
+        write_simple_element(writer, "year", &year);
         let _ = writer.write_event(Event::End(BytesEnd::new("dates")));
     }
 
@@ -388,6 +392,16 @@ fn write_record(writer: &mut Writer<Vec<u8>>, record: &Record) {
     }
 
     let _ = writer.write_event(Event::End(BytesEnd::new("record")));
+}
+
+/// The date of a `dates/year` element: its text, trimmed, read as a year.
+fn parse_year(text: &str) -> Option<PublicationDate> {
+    let year = text.trim().parse().ok()?;
+    Some(PublicationDate {
+        year,
+        month: None,
+        day: None,
+    })
 }
 
 /// Whether `segment` can be written as an element name in an extras path: an ASCII XML name, and
@@ -491,7 +505,8 @@ struct PendingRecord {
     depth: usize,
     title: Option<String>,
     authors: Vec<String>,
-    year: Option<String>,
+    /// The date read from `dates/year` so far.
+    date: Option<Date>,
     journal: Option<String>,
     doi: Option<String>,
     pages: Option<String>,
@@ -561,7 +576,7 @@ impl PendingRecord {
         match read_field(&names) {
             Some(ReadField::Title) => self.title = value,
             Some(ReadField::Author) => self.authors.push(text.to_owned()),
-            Some(ReadField::Year) => self.year = value,
+            Some(ReadField::Year) => update_date(&mut self.date, text, parse_year),
             Some(ReadField::Journal) => self.journal = value,
             Some(ReadField::Doi) => self.doi = value,
             Some(ReadField::Pages) => self.pages = value,
@@ -585,15 +600,6 @@ impl PendingRecord {
     fn finish(self, diagnostics: &mut Vec<Diagnostic>) -> Record {
         report_missing_title(self.title.as_deref(), self.line_start, diagnostics);
 
-        let date = self
-            .year
-            .and_then(|y| y.trim().parse::<i32>().ok())
-            .map(|year| PublicationDate {
-                year,
-                month: None,
-                day: None,
-            });
-
         let mut extras = self.extras;
         // An empty identifier would be written as an empty element, which is not read back.
         let isbn = identifier::choose_into(
@@ -606,7 +612,7 @@ impl PendingRecord {
         Record {
             title: self.title,
             authors: self.authors,
-            date,
+            date: self.date,
             journal: self.journal,
             doi: self.doi,
             pages: self.pages,

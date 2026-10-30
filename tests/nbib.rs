@@ -8,11 +8,12 @@ use std::fmt::Write as _;
 use test_strategy::{Arbitrary, proptest};
 
 use biblio::nbib::{parse, serialize};
-use biblio::{Diagnostic, Error, PublicationDate, Record};
+use biblio::{Date, Diagnostic, Error, PublicationDate, Record};
 
 use common::{
-    IdentifierValues, arb_author, arb_blank, arb_date, arb_identifier_values, arb_keyword,
-    arb_pages, arb_raw_value, arb_text, arb_url, arb_volume, first_extra,
+    IdentifierValues, arb_author, arb_blank, arb_date, arb_digit_led_date, arb_identifier_values,
+    arb_keyword, arb_pages, arb_raw_value, arb_record_date, arb_text, arb_unreadable_date, arb_url,
+    arb_volume, first_extra, unparsed,
 };
 
 // -- Core parsing --
@@ -42,11 +43,11 @@ IS  - 1234-5678
     assert_eq!(r.authors, vec!["Doe, Jane", "Smith, John"]);
     assert_eq!(
         r.date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(9),
             day: Some(1),
-        })
+        }))
     );
     assert_eq!(r.journal.as_deref(), Some("Nature"));
     assert_eq!(r.doi.as_deref(), Some("10.1038/s41586-024-07386-0"));
@@ -105,11 +106,11 @@ IS  - 1546-170X
     );
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(1),
             day: Some(18),
-        })
+        }))
     );
     assert_eq!(
         records[0].journal.as_deref(),
@@ -131,11 +132,11 @@ IS  - 1546-170X
     );
     assert_eq!(
         records[1].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(3),
             day: None,
-        })
+        }))
     );
     assert_eq!(records[1].journal.as_deref(), Some("Nature Medicine"));
     assert_eq!(
@@ -365,11 +366,11 @@ DP  - 2024
     let records = parse(input).unwrap().records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: None,
             day: None,
-        })
+        }))
     );
 }
 
@@ -383,11 +384,11 @@ DP  - 2024 Sep
     let records = parse(input).unwrap().records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(9),
             day: None,
-        })
+        }))
     );
 }
 
@@ -401,11 +402,11 @@ DP  - 2024 Sep 1
     let records = parse(input).unwrap().records;
     assert_eq!(
         records[0].date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2024,
             month: Some(9),
             day: Some(1),
-        })
+        }))
     );
 }
 
@@ -691,7 +692,7 @@ fn arb_nbib_record() -> impl Strategy<Value = Record> {
     (
         proptest::option::of(arb_text(80)),
         proptest::collection::vec(arb_author(), 0..5),
-        proptest::option::of(arb_date()),
+        proptest::option::of(arb_record_date(arb_date())),
         proptest::option::of(arb_text(60)),
         proptest::option::of("10\\.[0-9]{4}/[A-Za-z0-9().\\-]{3,30}"),
         proptest::option::of(arb_pages()),
@@ -758,8 +759,9 @@ fn date_round_trip(#[strategy(arb_date())] date: PublicationDate) {
         .unwrap()
         .records[0]
         .date
+        .clone()
         .unwrap();
-    prop_assert_eq!(date, reparsed);
+    prop_assert_eq!(Date::Parsed(date), reparsed);
 }
 
 /// Serialising a record and parsing the output gives back the same record.
@@ -1177,6 +1179,52 @@ fn identifiers_round_trip(#[strategy(arb_identifier_values())] listed: Identifie
     }
     let record = record_with(&tag_lines);
     prop_assert_eq!(record.isbn.as_deref(), Some(listed.lowest()));
+    let output = serialize(std::slice::from_ref(&record));
+    prop_assert_eq!(parse(&output).unwrap().records, vec![record]);
+}
+
+// -- Unreadable dates --
+
+/// A `DP` no year can be read from is kept as its text, and written back as `DP`; a blank `DP`
+/// gives no date.
+#[test]
+fn unreadable_date_kept_and_written_back() {
+    let record = record_with("DP  - in press\n");
+    assert_eq!(record.date, Some(unparsed("in press")));
+    let output = serialize(std::slice::from_ref(&record));
+    assert!(output.contains("DP  - in press\n"), "{output}");
+    assert_eq!(parse(&output).unwrap().records, [record]);
+    assert_eq!(record_with("DP  -  \n").date, None);
+}
+
+/// A readable `DP` wins over unreadable text, whichever comes first.
+#[test]
+fn readable_date_wins_over_unreadable_text() {
+    for tag_lines in [
+        "DP  - 2020\nDP  - in press\n",
+        "DP  - in press\nDP  - 2020\n",
+    ] {
+        assert_eq!(
+            record_with(tag_lines).date.as_ref().and_then(Date::year),
+            Some(2020),
+            "{tag_lines}"
+        );
+    }
+}
+
+/// Any unreadable date is kept, written back and read again unchanged.
+#[proptest]
+fn unreadable_date_round_trips(#[strategy(arb_unreadable_date())] text: String) {
+    let record = record_with(&format!("DP  - {text}\n"));
+    prop_assert_eq!(&record.date, &Some(unparsed(&text)));
+    let output = serialize(std::slice::from_ref(&record));
+    prop_assert_eq!(parse(&output).unwrap().records, vec![record]);
+}
+
+/// Any date text that starts with digits comes back the same when written and read again.
+#[proptest]
+fn digit_led_date_text_round_trips(#[strategy(arb_digit_led_date())] text: String) {
+    let record = record_with(&format!("DP  - {text}\\n"));
     let output = serialize(std::slice::from_ref(&record));
     prop_assert_eq!(parse(&output).unwrap().records, vec![record]);
 }

@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use biblatex::{
-    Chunk, ChunksExt, Date, DateValue, EntryType, PermissiveType, Person, RawBibliography,
-    RawEntry, Spanned,
+    Chunk, ChunksExt, Date as TypedDate, DateValue, EntryType, PermissiveType, Person,
+    RawBibliography, RawEntry, Spanned,
 };
 use winnow::Parser;
 use winnow::ascii::space0;
@@ -26,7 +26,7 @@ use crate::parse_util::{
     check_empty, non_blank, non_blank_values, own_extras, parsed, report_missing_title,
     strip_byte_order_mark,
 };
-use crate::{Diagnostic, Error, Parsed, PublicationDate, Record};
+use crate::{Date, Diagnostic, Error, Parsed, PublicationDate, Record};
 
 /// Parse `BibTeX`/`BibLaTeX` text into zero or more [`Record`]s.
 ///
@@ -102,19 +102,27 @@ use crate::{Diagnostic, Error, Parsed, PublicationDate, Record};
 /// is first read. A `crossref` child's extras include the fields it inherits, and `crossref` itself
 /// is kept; `xdata` is consumed while resolving and is not kept. A field that appears twice keeps
 /// its last value. Fields that are read but lose to another are dropped: `journal` when
-/// `journaltitle` is present, and values of `date`, `year` or `author`
-/// that cannot be read. The date comes from `date` when it gives one, and from `year` otherwise,
-/// so a readable `year` is dropped only when `date` can be read; a blank or unreadable `date`
-/// falls back to `year`. A `crossref` child of a type that inherits its parent's date, such as an
-/// `inproceedings` of a `proceedings`, takes the parent's date, and the underlying parser drops the
-/// child's own `year` while resolving, even when the parent's `date` cannot be read. A `date` that
-/// the underlying parser would fail on, such as `١٢` in digits that are not ASCII, is read only as
-/// free text, from which `2020 ١٢` still gives 2020; and a child that inherits a date whose day is
-/// unknown, in a month of fewer than 31 days, gets no date from it. A two-digit year expands as
-/// the underlying parser expands it, to a year from 1950 to 2049 (`44` gives 2044, `99` gives
-/// 1999), unless it has a sign, which marks a full year: `-44` gives -44 and `+77` gives 77. An
-/// entry whose date is filled in from a `crossref` parent or an `xdata` entry still gets the
-/// parser's reading of a signed two-digit year there, so `-44` gives it 1956.
+/// `journaltitle` is present, values of `author` that cannot be read, and a `date` or `year` that
+/// loses to the other. The date comes from `date` when it gives one, and from `year` otherwise, so
+/// a readable `year` is dropped only when `date` can be read; a blank or unreadable `date` falls
+/// back to `year`. A `year` that is not a number is read by the rules of `date`, so `2020 in press`
+/// or `2019/2020` gives 2020 or 2019 there as well. When neither gives a date, the text of `date`,
+/// or else of `year`, is kept as [`Date::Unparsed`] if it is not blank, and is written back as
+/// `date`. A date's month is written as `month`, which is not read back, so only its year comes
+/// back. A `crossref` child of a type that inherits its parent's date, such as an `inproceedings`
+/// of a `proceedings`, takes the parent's date, and the underlying parser drops the child's own
+/// `year` while resolving, even when the parent's `date` cannot be read, so then the parent's text
+/// wins over the child's year; the same holds for a date taken from an `xdata` entry. An unreadable
+/// `year` in an entry that another refers to still makes the underlying parser fail on the whole
+/// input, which is then read entry by entry, without resolving references. A `date` that the
+/// underlying parser would fail on, such as `١٢` in digits that are not ASCII, is read only as free
+/// text, from which `2020 ١٢` still gives 2020; and a child that inherits a date whose day is
+/// unknown, in a month of fewer than 31 days, gets its year and month from the range ending on day
+/// 31 that the underlying parser writes for it, and cannot read. A two-digit year expands as the
+/// underlying parser expands it, to a year from 1950 to 2049 (`44` gives 2044, `99` gives 1999),
+/// unless it has a sign, which marks a full year: `-44` gives -44 and `+77` gives 77. An entry
+/// whose date is filled in from a `crossref` parent or an `xdata` entry still gets the parser's
+/// reading of a signed two-digit year there, so `-44` gives it 1956.
 ///
 /// `BibTeX` and `BibLaTeX` have no field for the source database, so [`Record::database`] is never
 /// set; exporter fields such as `source` (Scopus) stay in extras. `BibLaTeX`'s `label` field is a
@@ -360,7 +368,10 @@ pub fn serialize(records: &[Record]) -> String {
         }
 
         let mut wrote_month = false;
-        if let Some(date) = record.date {
+        if let Some(Date::Unparsed(text)) = &record.date {
+            emit(&mut out, "date", text);
+        }
+        if let Some(date) = record.date.as_ref().and_then(Date::parsed) {
             emit(&mut out, "year", &date.year.to_string());
             if let Some(m) = date.month {
                 emit(&mut out, "month", &m.to_string());
@@ -763,10 +774,24 @@ fn format_person(person: &Person) -> String {
     parts
 }
 
-/// Extract a [`PublicationDate`] from a biblatex entry: from the `date` field if it gives one,
-/// otherwise from the `year` field, so a blank or unreadable `date` does not hide a usable `year`.
-fn parse_date(entry: &biblatex::Entry) -> Option<PublicationDate> {
-    date_field(entry).or_else(|| year_field(entry))
+/// Extract the [`Date`] of a biblatex entry: from the `date` field if it gives one, otherwise
+/// from the `year` field, read as a number or else by the rules of `date`, so a blank or
+/// unreadable `date` does not hide a usable `year`. When neither gives one, the text of `date`,
+/// or else of `year`, is kept if it is not blank; it is text the rules of `date` cannot read, so
+/// it is written back as `date`.
+fn parse_date(entry: &biblatex::Entry) -> Option<Date> {
+    let year_text = || date_from_text(&entry.get("year")?.format_verbatim());
+    if let Some(date) = date_field(entry)
+        .or_else(|| year_field(entry))
+        .or_else(year_text)
+    {
+        return Some(Date::Parsed(date));
+    }
+    ["date", "year"].into_iter().find_map(|name| {
+        let text = entry.get(name)?.format_verbatim();
+        let text = text.trim();
+        (!text.is_empty()).then(|| Date::Unparsed(text.to_owned()))
+    })
 }
 
 /// The date the `date` field gives: an ISO 8601 date; the start of a range, or its end when the
@@ -779,14 +804,25 @@ fn parse_date(entry: &biblatex::Entry) -> Option<PublicationDate> {
 /// fresh copy of its text, because the parser fails on the position of a date it wrote itself,
 /// as it does for one inherited through `crossref`.
 fn date_field(entry: &biblatex::Entry) -> Option<PublicationDate> {
-    let text = entry.get("date")?.format_verbatim();
+    date_from_text(&entry.get("date")?.format_verbatim())
+}
+
+/// The date that the text of a `date` field gives, by the rules of [`date_field`]. A range from
+/// the first to the 31st of a month with fewer days, which the underlying parser writes for a date
+/// whose day is unknown when an entry inherits it, and then cannot read, gives that year and
+/// month.
+fn date_from_text(text: &str) -> Option<PublicationDate> {
+    let text = text.to_owned();
     let typed = if guard::date_may_panic(&text) {
         None
     } else {
         let span = 0..text.len();
-        Date::parse(&[Spanned::new(Chunk::Verbatim(text.clone()), span)]).ok()
+        TypedDate::parse(&[Spanned::new(Chunk::Verbatim(text.clone()), span)]).ok()
     };
     let Some(d) = typed else {
+        if let Some(date) = unknown_day_range(&text) {
+            return Some(date);
+        }
         let year = text.split_whitespace().next()?.parse().ok()?;
         return Some(PublicationDate {
             year,
@@ -807,6 +843,27 @@ fn date_field(entry: &biblatex::Entry) -> Option<PublicationDate> {
         year: signed_short_year(source).unwrap_or(dt.year),
         month: dt.month.map(|m| m + 1),
         day: dt.day.map(|d| d + 1),
+    })
+}
+
+/// The year and month of `Y-MM-01/Y-MM-31`, the range the underlying parser writes for
+/// `Y-MM-XX`, a date whose day is unknown, when an entry inherits it.
+fn unknown_day_range(text: &str) -> Option<PublicationDate> {
+    let (start, end) = text.trim().split_once('/')?;
+    let year_month = start.strip_suffix("-01")?;
+    if end.strip_suffix("-31")? != year_month {
+        return None;
+    }
+    let (year, month) = year_month.rsplit_once('-')?;
+    Some(PublicationDate {
+        year: year.parse().ok()?,
+        month: Some(
+            month
+                .parse()
+                .ok()
+                .filter(|month| (1..=12).contains(month))?,
+        ),
+        day: None,
     })
 }
 

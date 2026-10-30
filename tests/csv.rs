@@ -9,9 +9,12 @@ use proptest::sample::select;
 use test_strategy::{Arbitrary, proptest};
 
 use biblio::csv::{Layout, detect_layout, parse, parse_as, serialize, serialize_as};
-use biblio::{Diagnostic, Error, PublicationDate, Record};
+use biblio::{Date, Diagnostic, Error, PublicationDate, Record};
 
-use common::{IdentifierValues, arb_date, arb_identifier_values, arb_url, first_extra};
+use common::{
+    IdentifierValues, arb_date, arb_digit_led_date, arb_identifier_values, arb_record_date,
+    arb_unreadable_date, arb_url, first_extra, unparsed,
+};
 
 /// The single record of `input`, read with its layout detected.
 fn only_record(input: &str) -> Record {
@@ -41,7 +44,7 @@ author,title,year,journal,abstract,doi,number,pages,volume,isbn,record_id,label,
     let record = only_record(input);
     assert_eq!(record.authors, vec!["Doe, Jane", "Roe, Rick"]);
     assert_eq!(record.title.as_deref(), Some("A title"));
-    assert_eq!(record.date, Some(year(2008)));
+    assert_eq!(record.date, Some(Date::Parsed(year(2008))));
     assert_eq!(record.journal.as_deref(), Some("Curr Opin Lipidol"));
     assert_eq!(record.abstract_text.as_deref(), Some("An abstract"));
     assert_eq!(record.doi.as_deref(), Some("10.1/x"));
@@ -81,18 +84,20 @@ fn generic_date_preferred_over_year() {
     let record = only_record("title,year,date\nT,2020,2019-05-03\n");
     assert_eq!(
         record.date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2019,
             month: Some(5),
             day: Some(3),
-        })
+        }))
     );
     assert!(record.extras.is_empty(), "{:?}", record.extras);
 
-    assert_eq!(only_record("title,year\nT,in press\n").date, None);
+    let unreadable_year = only_record("title,year\nT,in press\n");
+    assert_eq!(unreadable_year.date, Some(unparsed("in press")));
+    assert!(unreadable_year.extras.is_empty());
     assert_eq!(
         only_record("title,year,date\nT,2020,May\n").date,
-        Some(year(2020))
+        Some(Date::Parsed(year(2020)))
     );
 }
 
@@ -166,11 +171,11 @@ fn zotero_columns_read() {
     assert_eq!(record.abstract_text.as_deref(), Some("An abstract"));
     assert_eq!(
         record.date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2022,
             month: Some(5),
             day: None,
-        })
+        }))
     );
     assert_eq!(record.pages.as_deref(), Some("1032-1038"));
     assert_eq!(record.number.as_deref(), Some("3"));
@@ -202,13 +207,16 @@ fn zotero_dates() {
     let date_of = |row: &str| only_record(&format!("{header}\n{row}\n")).date;
     assert_eq!(
         date_of("K,book,2019,T,2019-05-00"),
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2019,
             month: Some(5),
             day: None,
-        })
+        }))
     );
-    assert_eq!(date_of("K,book,2019,T,Spring 2019"), Some(year(2019)));
+    assert_eq!(
+        date_of("K,book,2019,T,Spring 2019"),
+        Some(Date::Parsed(year(2019)))
+    );
 }
 
 /// Zotero writes an identifier made of ISSNs to `ISSN`, any other to `ISBN`, and a second
@@ -267,7 +275,7 @@ fn syrf_read_and_written() {
     assert_eq!(record.journal.as_deref(), Some("Journal 1"));
     assert_eq!(record.abstract_text.as_deref(), Some("Abstract 1"));
     assert_eq!(record.urls, vec!["https://a.org"]);
-    assert_eq!(record.date, Some(year(2020)));
+    assert_eq!(record.date, Some(Date::Parsed(year(2020))));
     assert_eq!(record.doi.as_deref(), Some("DOI 1"));
     assert_eq!(record.keywords, vec!["cats", "dogs"]);
     assert_eq!(first_extra(record, "csv:PdfRelativePath"), Some("1.pdf"));
@@ -303,7 +311,7 @@ fn semicolon_separated_file_read() {
 
     let zotero = "Key;Item Type;Publication Year;Title\nK;book;2020;T\n";
     assert_eq!(detect_layout(zotero), Layout::Zotero);
-    assert_eq!(only_record(zotero).date, Some(year(2020)));
+    assert_eq!(only_record(zotero).date, Some(Date::Parsed(year(2020))));
 }
 
 /// Semicolons inside quotes do not count towards the delimiter.
@@ -560,7 +568,7 @@ fn arb_csv_record(layout: Layout) -> impl Strategy<Value = Record> {
         (scalar(), scalar(), scalar(), scalar()),
         (scalar(), scalar(), scalar(), option::of(arb_identifier())),
         (scalar(), scalar()),
-        option::of(arb_date()),
+        option::of(arb_record_date(arb_date())),
         lists,
         arb_csv_extras(),
         pass_through,
@@ -614,8 +622,9 @@ fn arb_csv_record(layout: Layout) -> impl Strategy<Value = Record> {
                         }
                     }
                 }
-                if layout == Layout::Syrf {
-                    record.date = record.date.map(|date| year(date.year));
+                // `SyRF` keeps only the year of a date it can read.
+                if let (Layout::Syrf, Some(Date::Parsed(date))) = (layout, &record.date) {
+                    record.date = Some(Date::Parsed(year(date.year)));
                 }
                 record.extras = extras;
                 record
@@ -913,20 +922,21 @@ fn zotero_keeps_second_identifier() {
     }
 }
 
-/// Date and year text that cannot be read as a date is kept in extras, and written back in its
-/// column. Regression test: it used to be dropped.
+/// Date text that cannot be read is the record's date, and year text beside it is kept in
+/// extras; both are written back in their columns. Regression test: they used to be dropped.
 #[test]
 fn unreadable_dates_kept_and_written_back() {
     let generic = only_record("title,year,date\nT,in press,n.d.\n");
-    assert_eq!(generic.date, None);
+    assert_eq!(generic.date, Some(unparsed("n.d.")));
     assert_eq!(first_extra(&generic, "csv:year"), Some("in press"));
-    assert_eq!(first_extra(&generic, "csv:date"), Some("n.d."));
+    assert!(!generic.extras.contains_key("csv:date"));
     let output = serialize(std::slice::from_ref(&generic));
     assert_eq!(parse(&output).unwrap().records, vec![generic]);
 
     let zotero_input = "Key,Item Type,Publication Year,Title,Date\nK,book,,T,May 2019\n";
     let zotero = only_record(zotero_input);
-    assert_eq!(first_extra(&zotero, "csv:Date"), Some("May 2019"));
+    assert_eq!(zotero.date, Some(unparsed("May 2019")));
+    assert!(!zotero.extras.contains_key("csv:Date"));
     let output = serialize_as(Layout::Zotero, std::slice::from_ref(&zotero));
     assert_eq!(parse(&output).unwrap().records, vec![zotero]);
 }
@@ -960,11 +970,11 @@ fn day_followed_by_time_read() {
     let record = only_record("title,date\nT,2019-05-15T10:00\n");
     assert_eq!(
         record.date,
-        Some(PublicationDate {
+        Some(Date::Parsed(PublicationDate {
             year: 2019,
             month: Some(5),
             day: Some(15),
-        })
+        }))
     );
 }
 
@@ -985,13 +995,13 @@ fn blank_lines_before_semicolon_header_skipped() {
     assert_eq!(record.doi.as_deref(), Some("10.1/x"));
 }
 
-/// A date whose year has too many digits for a year is not read; the text is kept in extras.
+/// A date whose year has too many digits for a year is not read; its text is kept as the date.
 #[test]
-fn year_out_of_range_gives_no_date() {
+fn year_out_of_range_kept_as_text() {
     for date in ["99999999999999999999999", "2147483648-05-01", "-2147483649"] {
         let record = only_record(&format!("title,date\nT,{date}\n"));
-        assert_eq!(record.date, None, "{date}");
-        assert_eq!(first_extra(&record, "csv:date"), Some(date));
+        assert_eq!(record.date, Some(unparsed(date)), "{date}");
+        assert!(record.extras.is_empty(), "{date}");
     }
 }
 
@@ -1140,4 +1150,117 @@ fn separator_only_cell_gives_no_identifier() {
     let alone = only_record(&format!("{header}\nK,book,2020,T,;,\n"));
     assert_eq!(alone.isbn, None);
     assert_eq!(only_record("title,isbn\nT,\"NA,\"\n").isbn, None);
+}
+
+// -- Unreadable dates --
+
+/// An unreadable date is written in the date column of a layout that has one, and in the year
+/// column of `SyRF`, which has none; each reads it back unchanged.
+#[test]
+fn unreadable_date_written_to_date_column_or_year() {
+    let record = Record::builder()
+        .title("T")
+        .date(Date::Unparsed("in press".to_owned()))
+        .build();
+    for (layout, header) in [
+        (Layout::Generic, "date"),
+        (Layout::Zotero, "Date"),
+        (Layout::Syrf, "Year"),
+    ] {
+        let output = serialize_as(layout, std::slice::from_ref(&record));
+        let mut lines = output.lines();
+        let headers: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let cells: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let written: Vec<&str> = headers
+            .iter()
+            .zip(&cells)
+            .filter(|(_, cell)| **cell == "in press")
+            .map(|(header, _)| *header)
+            .collect();
+        assert_eq!(written, [header], "{output}");
+        let back = parse_as(layout, &output).unwrap().records.remove(0);
+        assert_eq!(back.date, record.date, "{output}");
+    }
+}
+
+/// A readable year wins over unreadable date text, which stays in extras.
+#[test]
+fn readable_year_wins_over_unreadable_date_text() {
+    let record = only_record("title,date,year\nT,in press,2020\n");
+    assert_eq!(record.date, Some(Date::Parsed(year(2020))));
+    assert_eq!(first_extra(&record, "csv:date"), Some("in press"));
+}
+
+/// Any unreadable date is kept, written back and read again unchanged, in every layout.
+#[proptest]
+fn unreadable_date_round_trips(
+    #[strategy(arb_unreadable_date())] text: String,
+    #[strategy(select(vec![Layout::Generic, Layout::Zotero, Layout::Syrf]))] layout: Layout,
+) {
+    let record = Record::builder()
+        .title("T")
+        .date(Date::Unparsed(text.clone()))
+        .build();
+    let output = serialize_as(layout, std::slice::from_ref(&record));
+    let back = parse_as(layout, &output).unwrap().records;
+    prop_assert_eq!(back, vec![record]);
+}
+
+/// Year text that the year column cannot read, but that starts like a date, stays in the year
+/// column, so reading the output gives the same text. Regression test: it was written to the date
+/// column, which read it as a date and lost the rest.
+#[test]
+fn unreadable_year_text_stays_in_year_column() {
+    for text in ["2019-2020", "2020-05", "2020-", "2019-13"] {
+        for (layout, input) in [
+            (Layout::Generic, format!("title,year\nT,{text}\n")),
+            (
+                Layout::Zotero,
+                format!("Key,Item Type,Publication Year,Title\nK,book,{text},T\n"),
+            ),
+        ] {
+            let record = parse_as(layout, &input).unwrap().records.remove(0);
+            assert_eq!(record.date, Some(unparsed(text)), "{text}");
+            let output = serialize_as(layout, std::slice::from_ref(&record));
+            assert_eq!(
+                parse_as(layout, &output).unwrap().records,
+                [record],
+                "{output}"
+            );
+        }
+    }
+}
+
+/// In Zotero, a readable `Date` wins over unreadable `Publication Year` text, and a readable year
+/// over unreadable `Date` text, which stays in extras.
+#[test]
+fn zotero_readable_date_wins_either_way() {
+    let header = "Key,Item Type,Publication Year,Title,Date";
+    let date_readable = only_record(&format!("{header}\nK,book,in press,T,2020-05\n"));
+    assert_eq!(date_readable.date.as_ref().and_then(Date::year), Some(2020));
+    let year_readable = only_record(&format!("{header}\nK,book,2020,T,in press\n"));
+    assert_eq!(year_readable.date, Some(Date::Parsed(year(2020))));
+    assert_eq!(first_extra(&year_readable, "csv:Date"), Some("in press"));
+}
+
+/// Any date text a layout cannot read comes back the same when written and read again.
+#[proptest]
+fn digit_led_date_text_round_trips(
+    #[strategy(arb_digit_led_date())] text: String,
+    #[strategy(select(vec![
+        (Layout::Generic, "year"),
+        (Layout::Generic, "date"),
+        (Layout::Zotero, "Publication Year"),
+        (Layout::Zotero, "Date"),
+        (Layout::Syrf, "Year"),
+    ]))]
+    column: (Layout, &'static str),
+) {
+    let (layout, header) = column;
+    let record = parse_as(layout, &format!("Title,{header}\nT,{text}\n"))
+        .unwrap()
+        .records
+        .remove(0);
+    let output = serialize_as(layout, std::slice::from_ref(&record));
+    prop_assert_eq!(parse_as(layout, &output).unwrap().records, vec![record]);
 }

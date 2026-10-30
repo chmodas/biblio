@@ -1,4 +1,4 @@
-use biblio::{Diagnostic, PublicationDate, Record};
+use biblio::{Date, Diagnostic, PublicationDate, Record};
 
 /// Every builder method sets its own field; `authors` appends after `author`, and `extra` appends
 /// to its key.
@@ -37,7 +37,7 @@ fn builder_sets_every_field() {
         record.authors,
         vec!["Doe, Jane", "Smith, John", "Roe, Rick"]
     );
-    assert_eq!(record.date, Some(date));
+    assert_eq!(record.date, Some(date.into()));
     assert_eq!(record.journal.as_deref(), Some("Nature"));
     assert_eq!(record.doi.as_deref(), Some("10.1000/xyz"));
     assert_eq!(record.pages.as_deref(), Some("1-10"));
@@ -113,4 +113,47 @@ fn diagnostic_line_and_display() {
         assert_eq!(diagnostic.line(), expected_line);
         assert_eq!(diagnostic.to_string(), text);
     }
+}
+
+/// A parsed date gives its year and parts, and shows as `PublicationDate` does.
+#[test]
+fn parsed_date_api() {
+    let parts = PublicationDate {
+        year: 2024,
+        month: Some(9),
+        day: Some(1),
+    };
+    let date = Date::from(parts);
+    assert_eq!(date, Date::Parsed(parts));
+    assert_eq!(date.year(), Some(2024));
+    assert_eq!(date.parsed(), Some(parts));
+    assert_eq!(date.to_string(), "2024-09-01");
+}
+
+/// Text that could not be read has no year or parts, and shows as written.
+#[test]
+fn unparsed_date_api() {
+    let date = Date::Unparsed("in press".to_owned());
+    assert_eq!(date.year(), None);
+    assert_eq!(date.parsed(), None);
+    assert_eq!(date.to_string(), "in press");
+}
+
+/// The builder takes a `PublicationDate` or a `Date`.
+#[test]
+fn builder_takes_either_date() {
+    let parts = PublicationDate {
+        year: 2020,
+        month: None,
+        day: None,
+    };
+    assert_eq!(
+        Record::builder().date(parts).build().date,
+        Some(Date::Parsed(parts))
+    );
+    let unparsed = Date::Unparsed("n.d.".to_owned());
+    assert_eq!(
+        Record::builder().date(unparsed.clone()).build().date,
+        Some(unparsed)
+    );
 }

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::{Diagnostic, Error, Parsed, Record};
+use crate::{Date, Diagnostic, Error, Parsed, PublicationDate, Record};
 
 /// Return [`Error::EmptyInput`] if `input` is empty or whitespace-only.
 pub(crate) fn check_empty(input: &str) -> Result<(), Error> {
@@ -128,4 +128,106 @@ pub(crate) fn own_extras<'a>(
         .collect();
     own.sort_unstable_by_key(|&(tag, _)| tag);
     own
+}
+
+/// Update the date being read, `slot`, with one more date `value`, read by `parse`.
+///
+/// A value `parse` reads replaces the date, so the last readable value wins. Text it cannot read
+/// is kept, trimmed, as [`Date::Unparsed`], unless the date already is one that was read, which
+/// wins over any text. A blank value leaves the date as it was.
+pub(crate) fn update_date(
+    slot: &mut Option<Date>,
+    value: &str,
+    parse: impl FnOnce(&str) -> Option<PublicationDate>,
+) {
+    if let Some(date) = parse(value) {
+        *slot = Some(Date::Parsed(date));
+    } else if !value.trim().is_empty() && !matches!(slot, Some(Date::Parsed(_))) {
+        *slot = Some(Date::Unparsed(value.trim().to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use test_strategy::proptest;
+
+    use super::*;
+
+    /// A year read from the whole of `value`, as a stand-in for a format's date parser.
+    fn year_only(value: &str) -> Option<PublicationDate> {
+        let year = value.trim().parse().ok()?;
+        Some(PublicationDate {
+            year,
+            month: None,
+            day: None,
+        })
+    }
+
+    /// The date read from `values` in turn.
+    fn read(values: &[&str]) -> Option<Date> {
+        let mut slot = None;
+        for value in values {
+            update_date(&mut slot, value, year_only);
+        }
+        slot
+    }
+
+    /// A parsed date of only `year`.
+    fn parsed(year: i32) -> Option<Date> {
+        year_only(&year.to_string()).map(Date::Parsed)
+    }
+
+    /// A readable value replaces any date; text replaces text but not a readable date; a blank
+    /// value changes nothing.
+    #[test]
+    fn every_transition() {
+        assert_eq!(read(&[]), None);
+        assert_eq!(read(&[" "]), None);
+        assert_eq!(read(&["2020"]), parsed(2020));
+        assert_eq!(
+            read(&[" in press "]),
+            Some(Date::Unparsed("in press".to_owned()))
+        );
+        assert_eq!(
+            read(&["in press", "n.d."]),
+            Some(Date::Unparsed("n.d.".to_owned()))
+        );
+        assert_eq!(read(&["in press", "2020"]), parsed(2020));
+        assert_eq!(read(&["2020", "in press"]), parsed(2020));
+        assert_eq!(read(&["2020", "2021"]), parsed(2021));
+        assert_eq!(read(&["2020", ""]), parsed(2020));
+        assert_eq!(
+            read(&["in press", ""]),
+            Some(Date::Unparsed("in press".to_owned()))
+        );
+    }
+
+    /// Any sequence of values gives the last readable one, or else the last text that is not
+    /// blank, trimmed, or else no date.
+    #[proptest]
+    fn matches_reference(
+        #[strategy(vec(prop_oneof![
+            (1900_i32..2100).prop_map(|year| year.to_string()),
+            "[ a-z.]{0,6}",
+        ], 0..6))]
+        values: Vec<String>,
+    ) {
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        let expected = values
+            .iter()
+            .rev()
+            .find_map(|value| year_only(value))
+            .map(Date::Parsed)
+            .or_else(|| {
+                values
+                    .iter()
+                    .rev()
+                    .map(|value| value.trim())
+                    .find(|value| !value.is_empty())
+                    .map(|value| Date::Unparsed(value.to_owned()))
+            });
+        prop_assert_eq!(read(&values), expected);
+    }
 }
